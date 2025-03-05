@@ -12,6 +12,12 @@ TEST_DIR = './dataset/test'
 # Cấu hình cho Azure Blob Storage
 AZURE = {
     "connection_string": "DefaultEndpointsProtocol=https;AccountName=smartaidoorstorage;AccountKey=MeSoOOMFojWjdJTjY95LneG920DXrVe8GZtaSQnNKrtPn1bTGxWtx5kRILY5A4qfwFdTwyfvPoO7+AStgx5LIw==;EndpointSuffix=core.windows.net",
-    "model_container": "base-model",       # Container chứa model đã train
-    "dataset_container": "training-images"      # Container chứa datasets của từng company
+    "model_container": "base-model",
+    "dataset_container": "training-images"
+}
+
+API_CONFIG = {
+    "base_url": "https://localhost:7016/api",
+    "signalr_hub_url": "https://localhost:7016/ai-training-hub",
+    "verify_ssl": False  # Set to True in production with proper SSL certificates
 }

@@ -49,6 +49,13 @@ async def download_model(company_id: str):
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"Model không tồn tại cho company {company_id}: {str(e)}")
 
+@app.get("/health")
+async def health_check():
+    """
+    Health check endpoint for container orchestration.
+    Returns 200 OK if the service is running.
+    """
+    return {"status": "healthy", "service": "face-recognition-api"}
 
 @app.post("/train/{company_id}")
 async def train_model(company_id: str):

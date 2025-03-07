@@ -17,7 +17,7 @@ AZURE = {
 }
 
 API_CONFIG = {
-    "base_url": "https://localhost:7016/api",
-    "signalr_hub_url": "https://localhost:7016/ai-training-hub",
-    "verify_ssl": False  # Set to True in production with proper SSL certificates
+    "base_url": "https://384c-118-69-182-144.ngrok-free.app/api",
+    "signalr_hub_url": "https://384c-118-69-182-144.ngrok-free.app/ai-training-hub",
+    "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

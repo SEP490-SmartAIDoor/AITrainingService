@@ -11,7 +11,7 @@ TEST_DIR = './dataset/test'
 
 # Cấu hình cho Azure Blob Storage
 AZURE = {
-    "connection_string": "DefaultEndpointsProtocol=https;AccountName=smartaidoorstorage;AccountKey=MeSoOOMFojWjdJTjY95LneG920DXrVe8GZtaSQnNKrtPn1bTGxWtx5kRILY5A4qfwFdTwyfvPoO7+AStgx5LIw==;EndpointSuffix=core.windows.net",
+    "connection_string": "DefaultEndpointsProtocol=https;AccountName=smartaidoor;AccountKey=Pt+/EtH5woQSRxDbme44oj6eDzS5B/hF8W8c4IZTMtuHLTNAYbXI6ehq0rs9xpbvljHB/I5EPQmO+AStvVO0XQ==;EndpointSuffix=core.windows.net",
     "model_container": "base-model",
     "dataset_container": "training-images"
 }

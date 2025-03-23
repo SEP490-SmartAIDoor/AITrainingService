@@ -131,13 +131,15 @@ def on_start_training_wrapper(*args):
             if isinstance(args[0], list) and len(args[0]) >= 2:
                 company_id = args[0][0]
                 model_version = args[0][1] if len(args[0]) > 1 else "1.0"
+                model_id = args[0][2] if len(args[0]) > 2 else None
             else:
                 # Otherwise, assume first arg is company_id
                 company_id = args[0]
                 # And second arg (if present) is model_version
                 model_version = args[1] if len(args) > 1 else "1.0"
+                model_id = args[2] if len(args) > 2 else None
 
-            logger.info(f"Extracted company_id: {company_id}, model_version: {model_version}")
+            logger.info(f"Extracted company_id: {company_id}, model_version: {model_version} with model id: {model_id}")
 
             if main_event_loop is None:
                 logger.error("Main event loop not initialized. Cannot schedule training task.")
@@ -145,7 +147,7 @@ def on_start_training_wrapper(*args):
 
             # Using the main_event_loop to schedule our coroutine
             asyncio.run_coroutine_threadsafe(
-                on_start_training(company_id, model_version),
+                on_start_training(company_id, model_version, model_id),
                 main_event_loop
             )
             logger.info(f"Successfully scheduled training task for company {company_id}")
@@ -156,11 +158,11 @@ def on_start_training_wrapper(*args):
         logger.error(f"Error scheduling training task: {str(e)}")
 
 
-async def on_start_training(company_id: str, model_version: str = "1.0"):
-    logger.info(f"Starting training process for company {company_id}, model version: {model_version}")
+async def on_start_training(company_id: str, model_version: str = "1.0", model_id: str = None):
+    logger.info(f"Starting training process for company {company_id}, model version: {model_version}, model id: {model_id}")
     try:
         # Run the training process in a separate task to not block
-        asyncio.create_task(train_model_for_company(company_id, model_version))
+        asyncio.create_task(train_model_for_company(company_id, model_version, model_id))
     except Exception as e:
         logger.error(f"Error processing training request: {str(e)}")
         # Only try to send the error if we have a connection - REMOVED await
@@ -172,7 +174,7 @@ async def on_start_training(company_id: str, model_version: str = "1.0"):
                 logger.error(f"Error sending TrainingError notification: {str(inner_e)}")
 
 
-async def train_model_for_company(company_id: str, model_version: str = "1.0"):
+async def train_model_for_company(company_id: str, model_version: str = "1.0", model_id: str = None):
     """
     Training model for a company.
     Sends progress updates via SignalR.
@@ -180,8 +182,13 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
     temp_dataset_dir = None
 
     try:
-        # Send initial progress update - REMOVED await
+        # Send initial progress update
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 0])
+
+        # Kiểm tra xem model_id có được cung cấp không
+        if not model_id:
+            logger.error(f"No model_id provided for company {company_id}")
+            raise Exception("Model ID is required for training")
 
         # Enrollment data is stored in <company_id>/enroll/ folder on DATASET_CONTAINER
         dataset_prefix = f"{company_id}/enroll/"
@@ -194,13 +201,11 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
         # Create temporary directory to download dataset, preserving folder structure
         temp_dataset_dir = tempfile.mkdtemp(prefix=f"dataset_{company_id}_")
 
-        # REMOVED await
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 10])
 
         # Download blobs
         await download_blobs(blobs_list, container_client, company_id, temp_dataset_dir)
 
-        # REMOVED await
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 30])
 
         # Initialize YOLO for face detection and FaceNet for recognition
@@ -235,7 +240,6 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
 
             # Process each image of the employee
             progress = 30 + int(60 * (i / len(employees)))
-            # REMOVED await
             safe_signalr_invoke("UpdateTrainingProgress", [company_id, progress])
 
             for file in os.listdir(employee_folder):
@@ -254,16 +258,15 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
             # Enroll employee using cropped face images
             recognizer.enroll_multiple(employee, cropped_folder, incremental=False)
 
-        # After enrolling all employees, save the entire employee_db as a pickle file
-        model_file_path = os.path.join(temp_dataset_dir, f"{company_id}_model.pkl")
+        # Sau khi đăng ký tất cả nhân viên, lưu employee_db dưới dạng file pickle với tên model_id
+        model_file_path = os.path.join(temp_dataset_dir, f"{model_id}_model.pkl")
         with open(model_file_path, "wb") as f:
             pickle.dump(recognizer.employee_db, f)
 
-        # REMOVED await
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 90])
 
-        # Upload model file to Azure Blob Storage
-        model_blob_name = f"{company_id}_model.pkl"
+        # Upload model file to Azure Blob Storage sử dụng model_id
+        model_blob_name = f"{model_id}_model.pkl"
         model_blob_client = blob_service_client.get_blob_client(container=MODEL_CONTAINER, blob=model_blob_name)
         with open(model_file_path, "rb") as data:
             model_blob_client.upload_blob(data, overwrite=True)
@@ -272,6 +275,7 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
         training_result = {
             "ModelVersion": model_version,
             "ModelPath": f"{MODEL_CONTAINER}/{model_blob_name}",
+            "ModelId": model_id,  # Thêm model_id vào kết quả
             "Metrics": json.dumps({
                 "accuracy": 0.95,
                 "precision": 0.96,
@@ -282,15 +286,14 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0"):
             "FaceResults": face_results
         }
 
-        # Complete training and notify via SignalR - REMOVED await
+        # Complete training and notify via SignalR
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 100])
         safe_signalr_invoke("CompleteTraining", [company_id, json.dumps(training_result)])
 
-        logger.info(f"Training completed for company {company_id}")
+        logger.info(f"Training completed for company {company_id} with model ID {model_id}")
 
     except Exception as e:
         logger.error(f"Error during training: {str(e)}")
-        # REMOVED await
         safe_signalr_invoke("TrainingError", [company_id, str(e)])
     finally:
         # Clean up temporary directory

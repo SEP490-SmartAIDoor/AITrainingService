@@ -17,7 +17,7 @@ AZURE = {
 }
 
 API_CONFIG = {
-    "base_url": "https://384c-118-69-182-144.ngrok-free.app/api",
-    "signalr_hub_url": "https://384c-118-69-182-144.ngrok-free.app/ai-training-hub",
+    "base_url": "https://smartaidoor-anh4b3dfb7e6hzdt.southeastasia-01.azurewebsites.net/api",
+    "signalr_hub_url": "https://smartaidoor-anh4b3dfb7e6hzdt.southeastasia-01.azurewebsites.net/ai-training-hub",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

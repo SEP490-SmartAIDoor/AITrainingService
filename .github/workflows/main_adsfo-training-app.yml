@@ -25,11 +25,6 @@ jobs:
           source venv/bin/activate
           pip install -r requirements.txt
         
-      - name: Run training script
-        run: |
-          source venv/bin/activate
-          python training_service.py
-          
       - name: Zip artifact for deployment
         run: zip release.zip ./* -r
       - name: Upload artifact for deployment jobs
@@ -53,6 +48,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: python-app
+      
       - name: Unzip artifact for deployment
         run: unzip release.zip
       
@@ -62,10 +58,17 @@ jobs:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_1182729CCA184A52AFD4F9524FA6553A }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_14CE6064760F4B42A14209F4AB566EAB }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_8EACA25714804B49B941E6E9941E3BBB }}
-      - name: 'Deploy to Azure Web App'
+      
+      - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v3
         id: deploy-to-webapp
         with:
           app-name: 'adsfo-training-app'
           slot-name: 'Production'
           package: release.zip
+
+      # Thiết lập Startup Command để chạy trong virtualenv
+      - name: Set startup command
+        run: |
+          az webapp config set --name adsfo-training-app --resource-group SmartAIDoor \
+          --startup-file "source venv/bin/activate && python training_service.py"

@@ -11,46 +11,20 @@ jobs:
       contents: read #This is required for actions/checkout
     steps:
       - uses: actions/checkout@v4
-      
       - name: Set up Python version
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      
       - name: Create and start virtual environment
         run: |
           python -m venv venv
-          echo "source $(pwd)/venv/bin/activate" >> $GITHUB_ENV
-      
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev # Required for OpenCV
+          source venv/bin/activate
       
       - name: Install dependencies
         run: |
           source venv/bin/activate
-          python -m pip install --upgrade pip
-          pip install wheel setuptools
-          # Install OpenCV separately first
-          pip install opencv-python==4.11.0.86
-          # Check the installed packages
-          pip list | grep -i opencv
-          # Continue with remaining requirements
           pip install -r requirements.txt
-          # Final check of installed packages
-          pip freeze
         
-      - name: Verify OpenCV installation
-        run: |
-          source venv/bin/activate
-          python -c "import sys; print(f'Python path: {sys.path}')"
-          python -c "import site; print(f'Site packages: {site.getsitepackages()}')"
-          echo "Attempting to find OpenCV package location:"
-          find venv -name "cv2*"
-          echo "Trying to import cv2:"
-          python -c "import cv2; print(f'OpenCV version: {cv2.__version__}')" || echo "Failed to import cv2"
-          
       - name: Run training script
         run: |
           source venv/bin/activate
@@ -58,7 +32,6 @@ jobs:
           
       - name: Zip artifact for deployment
         run: zip release.zip ./* -r
-      
       - name: Upload artifact for deployment jobs
         uses: actions/upload-artifact@v4
         with:
@@ -66,7 +39,6 @@ jobs:
           path: |
             release.zip
             !venv/
-  
   deploy:
     runs-on: ubuntu-latest
     needs: build
@@ -81,7 +53,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: python-app
-      
       - name: Unzip artifact for deployment
         run: unzip release.zip
       
@@ -91,7 +62,6 @@ jobs:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_1182729CCA184A52AFD4F9524FA6553A }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_14CE6064760F4B42A14209F4AB566EAB }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_8EACA25714804B49B941E6E9941E3BBB }}
-      
       - name: 'Deploy to Azure Web App'
         uses: azure/webapps-deploy@v3
         id: deploy-to-webapp

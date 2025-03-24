@@ -11,18 +11,32 @@ jobs:
       contents: read #This is required for actions/checkout
     steps:
       - uses: actions/checkout@v4
+      
       - name: Set up Python version
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      
       - name: Create and start virtual environment
         run: |
           python -m venv venv
           source venv/bin/activate
       
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-glx libglib2.0-0 # Required for OpenCV
+      
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
         
+      - name: Verify OpenCV installation
+        run: |
+          source venv/bin/activate
+          python -c "import cv2; print(f'OpenCV version: {cv2.__version__}')"
+          
       - name: Run training script
         run: |
           source venv/bin/activate
@@ -30,6 +44,7 @@ jobs:
           
       - name: Zip artifact for deployment
         run: zip release.zip ./* -r
+      
       - name: Upload artifact for deployment jobs
         uses: actions/upload-artifact@v4
         with:
@@ -37,6 +52,7 @@ jobs:
           path: |
             release.zip
             !venv/
+  
   deploy:
     runs-on: ubuntu-latest
     needs: build
@@ -51,6 +67,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: python-app
+      
       - name: Unzip artifact for deployment
         run: unzip release.zip
       
@@ -60,6 +77,7 @@ jobs:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_1182729CCA184A52AFD4F9524FA6553A }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_14CE6064760F4B42A14209F4AB566EAB }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_8EACA25714804B49B941E6E9941E3BBB }}
+      
       - name: 'Deploy to Azure Web App'
         uses: azure/webapps-deploy@v3
         id: deploy-to-webapp

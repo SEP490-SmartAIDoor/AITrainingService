@@ -412,7 +412,7 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
                 "accuracy": 0.95,
                 "precision": 0.96,
                 "recall": 0.94
-            }).replace('"', '\\"'),
+            }),
             "TotalFacesCount": total_faces,
             "TotalEmployeesCount": total_employees,
             "FaceResults": face_results

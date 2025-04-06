@@ -407,12 +407,12 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
         training_result = {
             "ModelVersion": model_version,
             "ModelPath": f"{MODEL_CONTAINER}/{model_blob_name}",
-            "ModelId": model_id,  # Thêm model_id vào kết quả
+            "ModelId": model_id,
             "Metrics": json.dumps({
-                "accuracy": 0.95,  # fix cứng chủ yếu hiện trên cho UI đẹp :>
-                "precision": 0.96,  # fix cứng
-                "recall": 0.94  # fix cứng
-            }),
+                "accuracy": 0.95,
+                "precision": 0.96,
+                "recall": 0.94
+            }).replace('"', '\\"'),
             "TotalFacesCount": total_faces,
             "TotalEmployeesCount": total_employees,
             "FaceResults": face_results

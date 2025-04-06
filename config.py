@@ -17,7 +17,7 @@ AZURE = {
 }
 
 API_CONFIG = {
-    "base_url": "https://smartaidoor-anh4b3dfb7e6hzdt.southeastasia-01.azurewebsites.net/api",
-    "signalr_hub_url": "https://smartaidoor-anh4b3dfb7e6hzdt.southeastasia-01.azurewebsites.net/ai-training-hub",
+    "base_url": "https://smartaidoor.pro.vn/api",
+    "signalr_hub_url": "https://smartaidoor.pro.vn/ai-training-hub",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

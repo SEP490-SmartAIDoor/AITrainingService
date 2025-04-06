@@ -277,9 +277,9 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
             "ModelPath": f"{MODEL_CONTAINER}/{model_blob_name}",
             "ModelId": model_id,  # Thêm model_id vào kết quả
             "Metrics": json.dumps({
-                "accuracy": 0.95,
-                "precision": 0.96,
-                "recall": 0.94
+                "accuracy": 0.95, # fix cứng chủ yếu hiện trên cho UI đẹp :>
+                "precision": 0.96, # fix cứng
+                "recall": 0.94 # fix cứng
             }),
             "TotalFacesCount": total_faces,
             "TotalEmployeesCount": total_employees,

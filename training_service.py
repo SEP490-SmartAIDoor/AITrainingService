@@ -6,6 +6,7 @@ import pickle
 import shutil
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -45,6 +46,25 @@ main_event_loop = None
 # Thread pool for background tasks
 thread_pool = ThreadPoolExecutor(max_workers=4)
 
+# === NEW ADDITIONS: Training Queue System ===
+# Maximum number of concurrent training jobs
+MAX_CONCURRENT_TRAININGS = 2
+
+# Training job timeout in seconds (30 minutes)
+TRAINING_TIMEOUT = 30 * 60
+
+# Semaphore to limit concurrent trainings
+training_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TRAININGS)
+
+# Queue for pending training jobs
+training_queue = asyncio.Queue()
+
+# Dictionary to track active training jobs with their start times
+active_trainings = {}
+
+# Lock for accessing the active_trainings dictionary
+active_trainings_lock = threading.Lock()
+
 
 def safe_signalr_invoke(method_name, args):
     """Safely invoke a SignalR method with error handling - non-async version"""
@@ -62,6 +82,7 @@ def safe_signalr_invoke(method_name, args):
     except Exception as e:
         logger.error(f"Error invoking SignalR method '{method_name}': {str(e)}")
         return False
+
 
 async def connect_to_signalr():
     global signalr_connection
@@ -83,11 +104,11 @@ async def connect_to_signalr():
             .with_url(SIGNALR_URL, options=options) \
             .configure_logging(logging.INFO) \
             .with_automatic_reconnect({
-                "type": "interval",
-                "keep_alive_interval": 10,
-                "reconnect_interval": 5,
-                "max_attempts": 5
-            }) \
+            "type": "interval",
+            "keep_alive_interval": 10,
+            "reconnect_interval": 5,
+            "max_attempts": 5
+        }) \
             .build()
 
         # Add connection lifecycle handlers
@@ -159,19 +180,130 @@ def on_start_training_wrapper(*args):
 
 
 async def on_start_training(company_id: str, model_version: str = "1.0", model_id: str = None):
-    logger.info(f"Starting training process for company {company_id}, model version: {model_version}, model id: {model_id}")
+    logger.info(
+        f"Adding training request to queue for company {company_id}, model version: {model_version}, model id: {model_id}")
     try:
-        # Run the training process in a separate task to not block
-        asyncio.create_task(train_model_for_company(company_id, model_version, model_id))
+        # Add to queue instead of running immediately
+        await training_queue.put((company_id, model_version, model_id))
+        # Notify that training request is queued
+        safe_signalr_invoke("TrainingQueued", [company_id, json.dumps({
+            "Position": training_queue.qsize(),
+            "EstimatedWaitTime": f"{training_queue.qsize() * 5} minutes (estimated)"
+        })])
     except Exception as e:
-        logger.error(f"Error processing training request: {str(e)}")
-        # Only try to send the error if we have a connection - REMOVED await
+        logger.error(f"Error queueing training request: {str(e)}")
         if signalr_connection:
             try:
-                # Direct call without await since it's not awaitable
                 signalr_connection.send("TrainingError", [company_id, str(e)])
             except Exception as inner_e:
                 logger.error(f"Error sending TrainingError notification: {str(inner_e)}")
+
+
+# New task to process the training queue
+async def process_training_queue():
+    """Background task that processes the training queue"""
+    logger.info("Training queue processor started")
+    while True:
+        try:
+            # Get the next training job from the queue
+            company_id, model_version, model_id = await training_queue.get()
+
+            # Try to acquire the semaphore (will wait if MAX_CONCURRENT_TRAININGS is reached)
+            async with training_semaphore:
+                logger.info(f"Starting training for company {company_id} from queue")
+                # Track start time for timeout monitoring
+                with active_trainings_lock:
+                    active_trainings[company_id] = {
+                        "start_time": time.time(),
+                        "model_id": model_id,
+                        "model_version": model_version,
+                        "task": None  # Will be set when the task is created
+                    }
+
+                # Create and start the training task
+                task = asyncio.create_task(
+                    train_model_for_company_with_timeout(company_id, model_version, model_id)
+                )
+
+                # Store the task reference for potential cancellation
+                with active_trainings_lock:
+                    if company_id in active_trainings:  # Check again in case it was removed
+                        active_trainings[company_id]["task"] = task
+
+                # Wait for the task to complete
+                await task
+
+                # Clean up the tracking entry
+                with active_trainings_lock:
+                    if company_id in active_trainings:
+                        del active_trainings[company_id]
+
+                # Mark the task as done in the queue
+                training_queue.task_done()
+
+        except Exception as e:
+            logger.error(f"Error in training queue processor: {str(e)}")
+            # Small delay to prevent tight loop in case of persistent errors
+            await asyncio.sleep(1)
+
+
+# New task to monitor for training timeouts
+async def monitor_training_timeouts():
+    """Background task that checks for and cancels training jobs that exceed the timeout"""
+    logger.info(f"Training timeout monitor started (timeout: {TRAINING_TIMEOUT} seconds)")
+    while True:
+        try:
+            current_time = time.time()
+            to_cancel = []
+
+            # Check for training jobs that have exceeded the timeout
+            with active_trainings_lock:
+                for company_id, info in active_trainings.items():
+                    if current_time - info["start_time"] > TRAINING_TIMEOUT:
+                        to_cancel.append((company_id, info))
+
+            # Cancel any timed-out jobs
+            for company_id, info in to_cancel:
+                logger.warning(
+                    f"Training job for company {company_id} exceeded timeout of {TRAINING_TIMEOUT} seconds, cancelling")
+
+                # Cancel the task if it exists and is still running
+                task = info.get("task")
+                if task and not task.done():
+                    task.cancel()
+
+                # Remove from active trainings
+                with active_trainings_lock:
+                    if company_id in active_trainings:
+                        del active_trainings[company_id]
+
+                # Notify about the timeout
+                safe_signalr_invoke("TrainingError",
+                                    [company_id, f"Training timed out after {TRAINING_TIMEOUT} seconds"])
+
+            # Check every 30 seconds
+            await asyncio.sleep(30)
+
+        except Exception as e:
+            logger.error(f"Error in timeout monitor: {str(e)}")
+            await asyncio.sleep(30)  # Continue checking even if there was an error
+
+
+async def train_model_for_company_with_timeout(company_id: str, model_version: str = "1.0", model_id: str = None):
+    """Wrapper around train_model_for_company that handles timeouts"""
+    try:
+        # Run the actual training function
+        await train_model_for_company(company_id, model_version, model_id)
+    except asyncio.CancelledError:
+        # This exception is raised when the task is cancelled due to timeout
+        logger.warning(f"Training for company {company_id} was cancelled (likely due to timeout)")
+        # Make sure we notify even if cancelled
+        safe_signalr_invoke("TrainingError", [company_id, "Training was cancelled due to timeout"])
+        # Re-raise to ensure proper task cleanup
+        raise
+    except Exception as e:
+        logger.error(f"Error during training with timeout wrapper: {str(e)}")
+        safe_signalr_invoke("TrainingError", [company_id, str(e)])
 
 
 async def train_model_for_company(company_id: str, model_version: str = "1.0", model_id: str = None):
@@ -277,9 +409,9 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
             "ModelPath": f"{MODEL_CONTAINER}/{model_blob_name}",
             "ModelId": model_id,  # Thêm model_id vào kết quả
             "Metrics": json.dumps({
-                "accuracy": 0.95, # fix cứng chủ yếu hiện trên cho UI đẹp :>
-                "precision": 0.96, # fix cứng
-                "recall": 0.94 # fix cứng
+                "accuracy": 0.95,  # fix cứng chủ yếu hiện trên cho UI đẹp :>
+                "precision": 0.96,  # fix cứng
+                "recall": 0.94  # fix cứng
             }),
             "TotalFacesCount": total_faces,
             "TotalEmployeesCount": total_employees,
@@ -299,6 +431,7 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
         # Clean up temporary directory
         if temp_dataset_dir and os.path.exists(temp_dataset_dir):
             shutil.rmtree(temp_dataset_dir)
+
 
 async def download_blobs(blobs_list, container_client, company_id, temp_dataset_dir):
     """Helper function to download blobs"""
@@ -364,6 +497,15 @@ async def lifespan(app: FastAPI):
             logger.warning("Failed to connect to SignalR hub on startup. Will continue without SignalR connection.")
         else:
             logger.info("Successfully connected to SignalR hub")
+
+        # Start the training queue processor
+        asyncio.create_task(process_training_queue())
+        logger.info("Training queue processor started")
+
+        # Start the training timeout monitor
+        asyncio.create_task(monitor_training_timeouts())
+        logger.info("Training timeout monitor started")
+
     except Exception as e:
         logger.error(f"Error during startup: {str(e)}")
 
@@ -389,10 +531,44 @@ app = FastAPI(lifespan=lifespan)
 async def health_check():
     """Health check endpoint"""
     is_healthy = signalr_connection is not None
+    queue_size = training_queue.qsize() if training_queue else 0
+
+    with active_trainings_lock:
+        active_jobs = len(active_trainings)
+
     return {
         "status": "healthy" if is_healthy else "unhealthy",
         "service": "face-recognition-training-api",
-        "signalr_connected": is_healthy
+        "signalr_connected": is_healthy,
+        "queue_status": {
+            "pending_jobs": queue_size,
+            "active_jobs": active_jobs,
+            "max_concurrent_jobs": MAX_CONCURRENT_TRAININGS
+        }
+    }
+
+
+@app.get("/queue")
+async def queue_status():
+    """Endpoint to check the training queue status"""
+    queue_size = training_queue.qsize()
+
+    with active_trainings_lock:
+        active_jobs = [
+            {
+                "company_id": company_id,
+                "model_id": info["model_id"],
+                "running_time": int(time.time() - info["start_time"]),
+                "time_remaining": max(0, TRAINING_TIMEOUT - int(time.time() - info["start_time"]))
+            }
+            for company_id, info in active_trainings.items()
+        ]
+
+    return {
+        "pending_jobs": queue_size,
+        "active_jobs": active_jobs,
+        "max_concurrent_jobs": MAX_CONCURRENT_TRAININGS,
+        "timeout_seconds": TRAINING_TIMEOUT
     }
 
 

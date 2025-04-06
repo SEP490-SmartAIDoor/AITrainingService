@@ -288,7 +288,7 @@ async def train_model_for_company(company_id: str, model_version: str = "1.0", m
 
         # Complete training and notify via SignalR
         safe_signalr_invoke("UpdateTrainingProgress", [company_id, 100])
-        safe_signalr_invoke("CompleteTraining", [company_id, json.dumps(training_result)])
+        safe_signalr_invoke("TrainingCompleted", [company_id, json.dumps(training_result)])
 
         logger.info(f"Training completed for company {company_id} with model ID {model_id}")
 

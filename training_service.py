@@ -7,569 +7,642 @@ import shutil
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
-
 import cv2
 import uvicorn
-from azure.storage.blob import BlobServiceClient
+import pika
 from fastapi import FastAPI
-from signalrcore.hub_connection_builder import HubConnectionBuilder
+from contextlib import asynccontextmanager
+from azure.storage.blob import BlobServiceClient
 from ultralytics import YOLO
-
-# Import configuration
-from config import AZURE, FACENET, API_CONFIG
-
-# Import face recognizer model
+from config import AZURE, FACENET, RABBITMQ
 from models.facenet_recognizer import FaceNetRecognizer
+from pika.exceptions import AMQPConnectionError, ChannelClosedByBroker, ConnectionClosedByBroker
+import queue
 
-# Logging configuration
-logging.basicConfig(level=logging.INFO,
-                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-logger = logging.getLogger("train_service")
-
-# Get Azure configuration from config.py
+# Azure config
 AZURE_CONNECTION_STRING = AZURE["connection_string"]
 MODEL_CONTAINER = AZURE["model_container"]
 DATASET_CONTAINER = AZURE["dataset_container"]
-
-# SignalR Configuration
-SIGNALR_URL = API_CONFIG["signalr_hub_url"]
-
-# Initialize Azure Blob client
 blob_service_client = BlobServiceClient.from_connection_string(AZURE_CONNECTION_STRING)
-signalr_connection = None
 
-# Global event loop reference that will be set during startup
+# Logging
+logger = logging.getLogger("train_service")
+logging.basicConfig(level=logging.INFO)
+
+# Globals
 main_event_loop = None
-
-# Thread pool for background tasks
-thread_pool = ThreadPoolExecutor(max_workers=4)
-
-# === NEW ADDITIONS: Training Queue System ===
-# Maximum number of concurrent training jobs
-MAX_CONCURRENT_TRAININGS = 2
-
-# Training job timeout in seconds (30 minutes)
-TRAINING_TIMEOUT = 30 * 60
-
-# Semaphore to limit concurrent trainings
-training_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TRAININGS)
-
-# Queue for pending training jobs
 training_queue = asyncio.Queue()
-
-# Dictionary to track active training jobs with their start times
+MAX_CONCURRENT_TRAININGS = 2
+TRAINING_TIMEOUT = 30 * 60
+training_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TRAININGS)
 active_trainings = {}
-
-# Lock for accessing the active_trainings dictionary
 active_trainings_lock = threading.Lock()
 
+# RabbitMQ connection setup
+RABBITMQ_RECONNECT_DELAY = 10  # seconds
+RABBITMQ_MAX_RETRIES = 30  # max number of retries before giving up
+TRAIN_QUEUE = RABBITMQ["train_queue"]
+NOTIFY_QUEUE = RABBITMQ["notify_queue"]
 
-def safe_signalr_invoke(method_name, args):
-    """Safely invoke a SignalR method with error handling - non-async version"""
-    global signalr_connection
+# Message backup queue for when RabbitMQ is down
+message_backup_queue = queue.Queue()
 
-    if not signalr_connection:
-        logger.warning(f"Cannot invoke SignalR method '{method_name}': Connection not initialized")
-        return False
-
-    try:
-        # signalrcore's send method is not awaitable, so we call it directly
-        signalr_connection.send(method_name, args)
-        logger.info(f"Successfully sent SignalR message: {method_name} with args {args}")
-        return True
-    except Exception as e:
-        logger.error(f"Error invoking SignalR method '{method_name}': {str(e)}")
-        return False
+# RabbitMQ connection state
+rabbit_connection = None
+rabbit_channel = None
+rabbitmq_connected = False
+rabbitmq_lock = threading.Lock()
 
 
-async def connect_to_signalr():
-    global signalr_connection
+def get_rabbitmq_connection():
+    """Create and return a new RabbitMQ connection with retry logic"""
+    global rabbit_connection, rabbit_channel, rabbitmq_connected
 
-    try:
-        # Get SSL verification setting from config
-        verify_ssl = API_CONFIG.get("verify_ssl", True)
+    rabbit_credentials = pika.PlainCredentials(RABBITMQ["username"], RABBITMQ["password"])
+    rabbit_parameters = pika.ConnectionParameters(
+        host=RABBITMQ["host"],
+        port=RABBITMQ["port"],
+        credentials=rabbit_credentials,
+        heartbeat=30,  # Add heartbeat to detect connection drops
+        blocked_connection_timeout=300,
+        connection_attempts=3,
+        retry_delay=2
+    )
 
-        # Set up options for SSL verification
-        options = {
-            "verify_ssl": verify_ssl
-        }
+    retries = 0
+    while retries < RABBITMQ_MAX_RETRIES:
+        try:
+            logger.info(f"Attempting to connect to RabbitMQ (attempt {retries + 1}/{RABBITMQ_MAX_RETRIES})")
+            connection = pika.BlockingConnection(rabbit_parameters)
+            channel = connection.channel()
 
-        if not verify_ssl:
-            logger.info("SSL certificate verification is disabled")
+            # Declare queues
+            channel.queue_declare(queue=TRAIN_QUEUE, durable=True)
+            channel.queue_declare(queue=NOTIFY_QUEUE, durable=True)
+            channel.basic_qos(prefetch_count=1)
 
-        # Create connection to SignalR hub
-        signalr_connection = HubConnectionBuilder() \
-            .with_url(SIGNALR_URL, options=options) \
-            .configure_logging(logging.INFO) \
-            .with_automatic_reconnect({
-            "type": "interval",
-            "keep_alive_interval": 10,
-            "reconnect_interval": 5,
-            "max_attempts": 5
-        }) \
-            .build()
+            logger.info("Successfully connected to RabbitMQ")
+            rabbitmq_connected = True
+            return connection, channel
 
-        # Add connection lifecycle handlers
-        signalr_connection.on_open(lambda: logger.info("SignalR connection opened"))
-        signalr_connection.on_close(lambda: logger.info("SignalR connection closed"))
-        signalr_connection.on_error(lambda error: logger.error(f"SignalR connection error: {error}"))
+        except (AMQPConnectionError, ConnectionError) as e:
+            retries += 1
+            logger.warning(f"Failed to connect to RabbitMQ: {e}. Retrying in {RABBITMQ_RECONNECT_DELAY} seconds...")
+            time.sleep(RABBITMQ_RECONNECT_DELAY)
 
-        # Register handlers for events from server with thread-safe wrapper function
-        signalr_connection.on("StartTraining", on_start_training_wrapper)
-        logger.info("Registered StartTraining handler")
-
-        # Connect to hub - note this is NOT awaitable in signalrcore
-        signalr_connection.start()
-        logger.info(f"Connected to SignalR hub at {SIGNALR_URL}")
-        return True
-
-    except Exception as e:
-        logger.error(f"Error connecting to SignalR hub: {str(e)}")
-        return False
+    logger.error(f"Failed to connect to RabbitMQ after {RABBITMQ_MAX_RETRIES} attempts")
+    rabbitmq_connected = False
+    return None, None
 
 
-def on_start_training_wrapper(*args):
-    """
-    Thread-safe non-coroutine wrapper for the on_start_training coroutine.
-    This gets called by SignalR in a background thread and safely schedules the
-    coroutine to run on the main event loop.
+def setup_rabbitmq_connection():
+    """Setup RabbitMQ connection and return connection and channel"""
+    global rabbit_connection, rabbit_channel, rabbitmq_connected
 
-    The handler accepts any number of arguments because the exact format of the
-    parameters from SignalR may vary depending on how the C# hub is configured.
-    """
-    global main_event_loop
-
-    # Log the exact arguments received to understand the format
-    logger.info(f"Received training request with args: {args} in thread {threading.current_thread().name}")
-
-    try:
-        # Extract company_id and model_version based on the arguments received
-        # This approach is more flexible to handle different parameter formats
-        if len(args) > 0:
-            # If a single parameter is a list/array, it might contain both values
-            if isinstance(args[0], list) and len(args[0]) >= 2:
-                company_id = args[0][0]
-                model_version = args[0][1] if len(args[0]) > 1 else "1.0"
-                model_id = args[0][2] if len(args[0]) > 2 else None
-            else:
-                # Otherwise, assume first arg is company_id
-                company_id = args[0]
-                # And second arg (if present) is model_version
-                model_version = args[1] if len(args) > 1 else "1.0"
-                model_id = args[2] if len(args) > 2 else None
-
-            logger.info(f"Extracted company_id: {company_id}, model_version: {model_version} with model id: {model_id}")
-
-            if main_event_loop is None:
-                logger.error("Main event loop not initialized. Cannot schedule training task.")
-                return
-
-            # Using the main_event_loop to schedule our coroutine
-            asyncio.run_coroutine_threadsafe(
-                on_start_training(company_id, model_version, model_id),
-                main_event_loop
-            )
-            logger.info(f"Successfully scheduled training task for company {company_id}")
-        else:
-            logger.error("Received StartTraining signal with no arguments")
-
-    except Exception as e:
-        logger.error(f"Error scheduling training task: {str(e)}")
-
-
-async def on_start_training(company_id: str, model_version: str = "1.0", model_id: str = None):
-    logger.info(
-        f"Adding training request to queue for company {company_id}, model version: {model_version}, model id: {model_id}")
-    try:
-        # Add to queue instead of running immediately
-        await training_queue.put((company_id, model_version, model_id))
-        # Notify that training request is queued
-        safe_signalr_invoke("TrainingQueued", [company_id, json.dumps({
-            "Position": training_queue.qsize(),
-            "EstimatedWaitTime": f"{training_queue.qsize() * 5} minutes (estimated)"
-        })])
-    except Exception as e:
-        logger.error(f"Error queueing training request: {str(e)}")
-        if signalr_connection:
+    with rabbitmq_lock:
+        # Close existing connection if it exists
+        if rabbit_connection and rabbit_connection.is_open:
             try:
-                signalr_connection.send("TrainingError", [company_id, str(e)])
-            except Exception as inner_e:
-                logger.error(f"Error sending TrainingError notification: {str(inner_e)}")
+                rabbit_connection.close()
+            except Exception:
+                pass
+
+        rabbit_connection, rabbit_channel = get_rabbitmq_connection()
+
+    return rabbit_connection, rabbit_channel
 
 
-# New task to process the training queue
-async def process_training_queue():
-    """Background task that processes the training queue"""
-    logger.info("Training queue processor started")
-    while True:
+def check_rabbitmq_connection():
+    """Check if RabbitMQ connection is still alive and reconnect if needed"""
+    global rabbit_connection, rabbit_channel, rabbitmq_connected
+
+    with rabbitmq_lock:
+        if not rabbit_connection or not rabbit_connection.is_open:
+            logger.warning("RabbitMQ connection is closed, attempting to reconnect")
+            rabbit_connection, rabbit_channel = get_rabbitmq_connection()
+            if rabbit_connection and rabbit_channel:
+                # Reestablish consumer
+                setup_rabbitmq_consumer()
+                # Process any backed up messages
+                process_backup_queue()
+                rabbitmq_connected = True
+                return True
+            else:
+                rabbitmq_connected = False
+                return False
+
         try:
-            # Get the next training job from the queue
-            company_id, model_version, model_id = await training_queue.get()
-
-            # Try to acquire the semaphore (will wait if MAX_CONCURRENT_TRAININGS is reached)
-            async with training_semaphore:
-                logger.info(f"Starting training for company {company_id} from queue")
-                # Track start time for timeout monitoring
-                with active_trainings_lock:
-                    active_trainings[company_id] = {
-                        "start_time": time.time(),
-                        "model_id": model_id,
-                        "model_version": model_version,
-                        "task": None  # Will be set when the task is created
-                    }
-
-                # Create and start the training task
-                task = asyncio.create_task(
-                    train_model_for_company_with_timeout(company_id, model_version, model_id)
-                )
-
-                # Store the task reference for potential cancellation
-                with active_trainings_lock:
-                    if company_id in active_trainings:  # Check again in case it was removed
-                        active_trainings[company_id]["task"] = task
-
-                # Wait for the task to complete
-                await task
-
-                # Clean up the tracking entry
-                with active_trainings_lock:
-                    if company_id in active_trainings:
-                        del active_trainings[company_id]
-
-                # Mark the task as done in the queue
-                training_queue.task_done()
-
+            # Check connection is still valid
+            rabbit_connection.process_data_events(time_limit=0)
+            rabbitmq_connected = True
+            return True
         except Exception as e:
-            logger.error(f"Error in training queue processor: {str(e)}")
-            # Small delay to prevent tight loop in case of persistent errors
-            await asyncio.sleep(1)
+            logger.warning(f"Error checking RabbitMQ connection: {e}")
+
+            # Close the current connection if it exists
+            try:
+                if rabbit_connection and rabbit_connection.is_open:
+                    rabbit_connection.close()
+            except Exception:
+                pass
+
+            # Try to reconnect
+            rabbit_connection, rabbit_channel = get_rabbitmq_connection()
+            if rabbit_connection and rabbit_channel:
+                # Reestablish consumer
+                setup_rabbitmq_consumer()
+                # Process any backed up messages
+                process_backup_queue()
+                rabbitmq_connected = True
+                return True
+            else:
+                rabbitmq_connected = False
+                return False
 
 
-# New task to monitor for training timeouts
-async def monitor_training_timeouts():
-    """Background task that checks for and cancels training jobs that exceed the timeout"""
-    logger.info(f"Training timeout monitor started (timeout: {TRAINING_TIMEOUT} seconds)")
-    while True:
+def process_backup_queue():
+    """Process any messages that were backed up while RabbitMQ was down"""
+    global message_backup_queue
+
+    if not rabbit_channel or not rabbit_connection or not rabbit_connection.is_open:
+        return
+
+    logger.info(f"Processing backup queue ({message_backup_queue.qsize()} messages)")
+    while not message_backup_queue.empty():
         try:
-            current_time = time.time()
-            to_cancel = []
-
-            # Check for training jobs that have exceeded the timeout
-            with active_trainings_lock:
-                for company_id, info in active_trainings.items():
-                    if current_time - info["start_time"] > TRAINING_TIMEOUT:
-                        to_cancel.append((company_id, info))
-
-            # Cancel any timed-out jobs
-            for company_id, info in to_cancel:
-                logger.warning(
-                    f"Training job for company {company_id} exceeded timeout of {TRAINING_TIMEOUT} seconds, cancelling")
-
-                # Cancel the task if it exists and is still running
-                task = info.get("task")
-                if task and not task.done():
-                    task.cancel()
-
-                # Remove from active trainings
-                with active_trainings_lock:
-                    if company_id in active_trainings:
-                        del active_trainings[company_id]
-
-                # Notify about the timeout
-                safe_signalr_invoke("TrainingError",
-                                    [company_id, f"Training timed out after {TRAINING_TIMEOUT} seconds"])
-
-            # Check every 30 seconds
-            await asyncio.sleep(30)
-
+            queue_name, message = message_backup_queue.get_nowait()
+            rabbit_channel.basic_publish(
+                exchange="",
+                routing_key=queue_name,
+                body=message,
+                properties=pika.BasicProperties(delivery_mode=2)  # Make message persistent
+            )
+            logger.info(f"Published backed up message to {queue_name}")
+        except queue.Empty:
+            break
         except Exception as e:
-            logger.error(f"Error in timeout monitor: {str(e)}")
-            await asyncio.sleep(30)  # Continue checking even if there was an error
+            logger.error(f"Error publishing backed up message: {e}")
+            # Put the message back in the queue for retry later
+            message_backup_queue.put((queue_name, message))
+            break
 
 
-async def train_model_for_company_with_timeout(company_id: str, model_version: str = "1.0", model_id: str = None):
-    """Wrapper around train_model_for_company that handles timeouts"""
+def setup_rabbitmq_consumer():
+    """Setup RabbitMQ consumer with the callback"""
+    if not rabbit_channel:
+        logger.warning("Cannot setup consumer: No RabbitMQ channel available")
+        return False
+
     try:
-        # Run the actual training function
-        await train_model_for_company(company_id, model_version, model_id)
-    except asyncio.CancelledError:
-        # This exception is raised when the task is cancelled due to timeout
-        logger.warning(f"Training for company {company_id} was cancelled (likely due to timeout)")
-        # Make sure we notify even if cancelled
-        safe_signalr_invoke("TrainingError", [company_id, "Training was cancelled due to timeout"])
-        # Re-raise to ensure proper task cleanup
-        raise
+        rabbit_channel.basic_consume(queue=TRAIN_QUEUE, on_message_callback=callback)
+        logger.info("RabbitMQ consumer setup successfully")
+        return True
     except Exception as e:
-        logger.error(f"Error during training with timeout wrapper: {str(e)}")
-        safe_signalr_invoke("TrainingError", [company_id, str(e)])
+        logger.error(f"Failed to setup RabbitMQ consumer: {e}")
+        return False
 
 
-async def train_model_for_company(company_id: str, model_version: str = "1.0", model_id: str = None):
-    """
-    Training model for a company.
-    Sends progress updates via SignalR.
-    """
-    temp_dataset_dir = None
+def start_rabbitmq_consumer():
+    """Start consuming messages from RabbitMQ with reconnection logic"""
+    global rabbit_connection, rabbit_channel
 
-    try:
-        # Send initial progress update
-        safe_signalr_invoke("UpdateTrainingProgress", [company_id, 0])
+    logger.info("[RabbitMQ] Consumer thread started")
+    consecutive_failures = 0
 
-        # Kiểm tra xem model_id có được cung cấp không
-        if not model_id:
-            logger.error(f"No model_id provided for company {company_id}")
-            raise Exception("Model ID is required for training")
+    while True:
+        try:
+            if not rabbit_connection or not rabbit_channel:
+                logger.info("No RabbitMQ connection, attempting to connect...")
+                rabbit_connection, rabbit_channel = setup_rabbitmq_connection()
+                if not rabbit_connection or not rabbit_channel:
+                    # Không thể kết nối, chờ và thử lại
+                    consecutive_failures += 1
+                    wait_time = min(60, RABBITMQ_RECONNECT_DELAY * consecutive_failures)
+                    logger.warning(f"Failed to connect to RabbitMQ, waiting {wait_time} seconds before retry...")
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    consecutive_failures = 0  # Reset đếm thất bại
 
-        # Enrollment data is stored in <company_id>/enroll/ folder on DATASET_CONTAINER
-        dataset_prefix = f"{company_id}/enroll/"
-        container_client = blob_service_client.get_container_client(DATASET_CONTAINER)
-
-        blobs_list = list(container_client.list_blobs(name_starts_with=dataset_prefix))
-        if not blobs_list:
-            raise Exception(f"No datasets found for company {company_id}")
-
-        # Create temporary directory to download dataset, preserving folder structure
-        temp_dataset_dir = tempfile.mkdtemp(prefix=f"dataset_{company_id}_")
-
-        safe_signalr_invoke("UpdateTrainingProgress", [company_id, 10])
-
-        # Download blobs
-        await download_blobs(blobs_list, container_client, company_id, temp_dataset_dir)
-
-        safe_signalr_invoke("UpdateTrainingProgress", [company_id, 30])
-
-        # Initialize YOLO for face detection and FaceNet for recognition
-        yolo_model = YOLO("yolov8n-face.pt")
-        recognizer = FaceNetRecognizer(
-            threshold=FACENET.get("threshold", 0.7),
-            use_augmentation=True  # Enable Data Augmentation during enrollment
-        )
-
-        # Path containing enrollment data: temp_dataset_dir/enroll/
-        enroll_dir = os.path.join(temp_dataset_dir, "enroll")
-        if not os.path.exists(enroll_dir):
-            raise Exception(f"Enrollment directory does not exist for company {company_id}")
-
-        # Track training results for each face
-        face_results = []
-        total_employees = 0
-        total_faces = 0
-
-        # Process each employee (each subfolder of enroll)
-        employees = os.listdir(enroll_dir)
-        for i, employee in enumerate(employees):
-            employee_folder = os.path.join(enroll_dir, employee)
-            if not os.path.isdir(employee_folder):
+            # Thiết lập consumer
+            if not setup_rabbitmq_consumer():
+                logger.warning("Failed to setup RabbitMQ consumer, retrying...")
+                time.sleep(RABBITMQ_RECONNECT_DELAY)
                 continue
 
-            total_employees += 1
+            logger.info("[RabbitMQ] Starting to consume messages")
+            # Bắt đầu tiêu thụ tin nhắn (hàm này chỉ return khi có lỗi hoặc kết nối bị đóng)
+            rabbit_channel.start_consuming()
 
-            # Create folder to store cropped face images for employee
-            cropped_folder = os.path.join(temp_dataset_dir, "cropped", employee)
-            os.makedirs(cropped_folder, exist_ok=True)
+        except (AMQPConnectionError, ConnectionClosedByBroker, ChannelClosedByBroker) as e:
+            logger.warning(f"RabbitMQ connection lost: {str(e)}")
 
-            # Process each image of the employee
-            progress = 30 + int(60 * (i / len(employees)))
-            safe_signalr_invoke("UpdateTrainingProgress", [company_id, progress])
+            # Đóng kết nối hiện tại nếu còn mở
+            try:
+                if rabbit_connection and rabbit_connection.is_open:
+                    rabbit_connection.close()
+            except Exception:
+                pass
 
-            for file in os.listdir(employee_folder):
-                if file.lower().endswith(('.jpg', '.png')):
-                    total_faces += 1
-                    # Get Face ID from filename (without extension)
-                    face_id = os.path.splitext(file)[0]
-                    image_path = os.path.join(employee_folder, file)
+            # Reset các biến kết nối
+            rabbit_connection = None
+            rabbit_channel = None
 
-                    success = process_face_image(yolo_model, image_path, cropped_folder, file)
-                    face_results.append({
-                        "FaceId": face_id,
-                        "Success": success
-                    })
+            # Tăng số lần thất bại và chờ trước khi thử lại
+            consecutive_failures += 1
+            wait_time = min(60, RABBITMQ_RECONNECT_DELAY * (2 ** consecutive_failures))  # Thử backoff theo cấp số nhân
+            logger.info(f"Waiting {wait_time} seconds before reconnecting to RabbitMQ...")
+            time.sleep(wait_time)
 
-            # Enroll employee using cropped face images
-            recognizer.enroll_multiple(employee, cropped_folder, incremental=False)
+        except Exception as e:
+            logger.error(f"Unexpected error in RabbitMQ consumer: {str(e)}")
+            consecutive_failures += 1
+            wait_time = min(60, RABBITMQ_RECONNECT_DELAY * consecutive_failures)
+            time.sleep(wait_time)
 
-        # Sau khi đăng ký tất cả nhân viên, lưu employee_db dưới dạng file pickle với tên model_id
+            # Reset kết nối để thử lại từ đầu
+            try:
+                if rabbit_connection and rabbit_connection.is_open:
+                    rabbit_connection.close()
+            except Exception:
+                pass
+            rabbit_connection = None
+            rabbit_channel = None
+
+
+def send_message_to_rabbitmq(queue_name, message_body):
+    """Send a message to RabbitMQ with retry logic and backup queue"""
+    global rabbit_connection, rabbit_channel, rabbitmq_connected
+
+    # Convert message to JSON string if it's a dict
+    if isinstance(message_body, dict):
+        message_body = json.dumps(message_body).encode("utf-8")
+    elif isinstance(message_body, str):
+        message_body = message_body.encode("utf-8")
+
+    # Check connection and try to reconnect if needed
+    with rabbitmq_lock:
+        connection_ok = check_rabbitmq_connection()
+
+        if not connection_ok:
+            # Backup the message for later delivery
+            logger.warning(f"RabbitMQ not available, backing up message to {queue_name}")
+            message_backup_queue.put((queue_name, message_body))
+            return False
+
+        try:
+            # Ensure queue exists
+            rabbit_channel.queue_declare(queue=queue_name, durable=True)
+
+            # Publish message
+            rabbit_channel.basic_publish(
+                exchange="",
+                routing_key=queue_name,
+                body=message_body,
+                properties=pika.BasicProperties(delivery_mode=2)  # Make message persistent
+            )
+            logger.info(f"Message sent to {queue_name}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send message to RabbitMQ: {e}")
+            # Backup the message for later delivery
+            message_backup_queue.put((queue_name, message_body))
+            return False
+
+
+# Callback for processing RabbitMQ messages
+def callback(ch, method, properties, body):
+    try:
+        data = json.loads(body.decode())
+        company_id = data.get("CompanyId")
+        model_id = data.get("ModelId", f"model_{int(time.time())}")
+        model_version = data.get("ModelVersion", "1.0")
+
+        logger.info(f"[RabbitMQ] Received training request for company {company_id}, model {model_id}")
+        asyncio.run_coroutine_threadsafe(
+            training_queue.put((company_id, model_version, model_id)), main_event_loop
+        )
+        ch.basic_ack(delivery_tag=method.delivery_tag)
+    except Exception as e:
+        logger.error(f"[RabbitMQ] Error handling message: {e}")
+        ch.basic_nack(delivery_tag=method.delivery_tag)
+
+
+def send_training_result(company_id, model_id, model_version, model_path, metrics, total_faces, total_employees,
+                         partially_failed=False, failed_employees=None):
+    """Send training result to RabbitMQ with retry logic and detailed information about partially failed trainings"""
+    try:
+        result = {
+            "ModelId": model_id,
+            "ModelVersion": model_version,
+            "ModelPath": model_path,
+            "Metrics": json.dumps(metrics),  # serialize dict thành string
+            "TotalFacesCount": total_faces,
+            "TotalEmployeesCount": total_employees,
+            "FaceResults": []  # optional
+        }
+
+        if partially_failed:
+            result["PartiallyFailed"] = True
+            if failed_employees:
+                result["FailedEmployees"] = failed_employees
+
+        message = {
+            "CompanyId": company_id,
+            "Result": result
+        }
+
+        success = send_message_to_rabbitmq(NOTIFY_QUEUE, message)
+        if success:
+            logger.info(f"[RabbitMQ] Sent training result for company {company_id}")
+        else:
+            logger.warning(f"[RabbitMQ] Training result for company {company_id} backed up for later delivery")
+    except Exception as e:
+        logger.error(f"[RabbitMQ] Failed to send result: {str(e)}")
+
+
+def send_training_error(company_id, error_message, failed_employees=None, error_type=None):
+    """Send training error to RabbitMQ with retry logic and detailed information"""
+    try:
+        # Convert string company_id to Guid format if needed
+        if isinstance(company_id, str):
+            company_id = company_id
+
+        error_details = {
+            "message": error_message,
+            "timestamp": time.time(),
+            "error_type": error_type or "face_detection_error" if "face" in error_message.lower() else "training_error"
+        }
+
+        if failed_employees:
+            error_details["failed_employees"] = failed_employees
+
+        # Format error message as expected by CompanyAIService.HandleTrainingErrorAsync
+        message = {
+            "CompanyId": company_id,
+            "Result": {
+                "Error": error_message,
+                "ErrorDetails": error_details,
+                "Status": "failed"
+            }
+        }
+
+        success = send_message_to_rabbitmq(NOTIFY_QUEUE, message)
+        if success:
+            logger.error(f"[RabbitMQ] Sent training error for company {company_id}: {error_message}")
+        else:
+            logger.warning(f"[RabbitMQ] Training error for company {company_id} backed up for later delivery")
+    except Exception as e:
+        logger.error(f"[RabbitMQ] Failed to send error message: {str(e)}")
+
+
+# Background task to periodically check RabbitMQ connection and process backup queue
+async def monitor_rabbitmq_connection():
+    """Periodic task to check RabbitMQ connection and process backup queue"""
+    while True:
+        await asyncio.sleep(30)  # Check every 30 seconds
+        with rabbitmq_lock:
+            if check_rabbitmq_connection() and not message_backup_queue.empty():
+                process_backup_queue()
+
+
+# Training logic
+async def process_training_queue():
+    while True:
+        company_id, model_version, model_id = await training_queue.get()
+        async with training_semaphore:
+            logger.info(f"🔧 Training started for company {company_id}")
+            task = asyncio.create_task(train_model_for_company(company_id, model_version, model_id))
+            with active_trainings_lock:
+                active_trainings[company_id] = {"task": task, "start_time": time.time()}
+            await task
+            with active_trainings_lock:
+                active_trainings.pop(company_id, None)
+            training_queue.task_done()
+
+
+async def monitor_training_timeouts():
+    while True:
+        await asyncio.sleep(10)
+        current_time = time.time()
+        with active_trainings_lock:
+            for company_id, info in list(active_trainings.items()):
+                if current_time - info["start_time"] > TRAINING_TIMEOUT:
+                    logger.warning(f"⏰ Timeout: Cancelling training for {company_id}")
+                    task = info["task"]
+                    if task and not task.done():
+                        task.cancel()
+                    active_trainings.pop(company_id, None)
+                    # Send timeout error to RabbitMQ
+                    send_training_error(company_id, "Training timed out after 30 minutes", error_type="timeout_error")
+
+
+async def train_model_for_company(company_id: str, model_version="1.0", model_id=None):
+    temp_dataset_dir = None
+    try:
+        if not model_id:
+            model_id = f"model_{int(time.time())}"
+        dataset_prefix = f"{company_id}/enroll/"
+        container_client = blob_service_client.get_container_client(DATASET_CONTAINER)
+        blobs = list(container_client.list_blobs(name_starts_with=dataset_prefix))
+        if not blobs:
+            raise Exception(f"Dataset not found in blob storage for company {company_id}")
+
+        temp_dataset_dir = tempfile.mkdtemp(prefix=f"dataset_{company_id}_")
+        logger.info(f"Created temp directory {temp_dataset_dir} for company {company_id}")
+
+        # Download dataset files
+        for blob in blobs:
+            rel_path = os.path.relpath(blob.name, start=f"{company_id}/")
+            file_path = os.path.join(temp_dataset_dir, rel_path)
+            os.makedirs(os.path.dirname(file_path), exist_ok=True)
+            with open(file_path, "wb") as f:
+                f.write(container_client.get_blob_client(blob).download_blob().readall())
+
+        logger.info(f"Downloaded dataset for company {company_id}")
+
+        # Initialize face detection model
+        yolo = YOLO("yolov8n-face.pt")
+        # Initialize face recognition model
+        recognizer = FaceNetRecognizer(threshold=FACENET["threshold"], use_augmentation=True)
+
+        # Process each employee's directory
+        enroll_dir = os.path.join(temp_dataset_dir, "enroll")
+        if not os.path.exists(enroll_dir):
+            raise Exception(f"Enroll directory not found at {enroll_dir}")
+
+        # Track employees with failed face detection
+        failed_employees = []
+        successful_employees = []
+        total_faces_detected = 0
+
+        # Process each employee
+        for emp in os.listdir(enroll_dir):
+            emp_dir = os.path.join(enroll_dir, emp)
+            if not os.path.isdir(emp_dir):
+                continue
+
+            cropped = os.path.join(temp_dataset_dir, "cropped", emp)
+            os.makedirs(cropped, exist_ok=True)
+
+            faces_detected = 0
+            for img in os.listdir(emp_dir):
+                if img.lower().endswith(('.jpg', '.png')):
+                    img_path = os.path.join(emp_dir, img)
+                    try:
+                        image = cv2.imread(img_path)
+                        if image is None:
+                            logger.warning(f"Could not read image {img_path}")
+                            continue
+
+                        # Detect faces using YOLO
+                        results = yolo(image)
+                        boxes = results[0].boxes.xyxy
+
+                        if len(boxes) > 0:
+                            x1, y1, x2, y2 = boxes[0].cpu().numpy().astype(int)
+                            face_crop = image[y1:y2, x1:x2]
+                            output_path = os.path.join(cropped, img)
+                            cv2.imwrite(output_path, face_crop)
+                            faces_detected += 1
+                            total_faces_detected += 1
+                    except Exception as e:
+                        logger.error(f"Error processing image {img_path}: {e}")
+
+            if faces_detected == 0:
+                failed_employees.append(emp)
+                logger.warning(f"No faces detected for employee {emp} in company {company_id}")
+                continue
+
+            # Attempt to enroll the employee
+            success, message = recognizer.enroll_multiple(emp, cropped, incremental=False)
+            if success:
+                successful_employees.append(emp)
+                logger.info(f"Successfully enrolled employee {emp} for company {company_id}: {message}")
+            else:
+                if emp not in failed_employees:
+                    failed_employees.append(emp)
+                logger.error(f"Failed to enroll employee {emp} for company {company_id}: {message}")
+
+        # Check if we have any successfully enrolled employees
+        if not successful_employees:
+            error_message = "No employees could be enrolled - no valid faces detected"
+            logger.error(f"Training failed for company {company_id}: {error_message}")
+            send_training_error(
+                company_id=company_id,
+                error_message=error_message,
+                failed_employees=failed_employees,
+                error_type="face_detection_error"
+            )
+            return
+
+        # Save the model
+        logger.info(f"Saving model for company {company_id} with {len(successful_employees)} employees")
         model_file_path = os.path.join(temp_dataset_dir, f"{model_id}_model.pkl")
         with open(model_file_path, "wb") as f:
             pickle.dump(recognizer.employee_db, f)
 
-        safe_signalr_invoke("UpdateTrainingProgress", [company_id, 90])
+        # Upload the model to Azure Blob Storage
+        blob_model_client = blob_service_client.get_blob_client(
+            container=MODEL_CONTAINER,
+            blob=f"{company_id}/{model_id}_model.pkl"
+        )
+        with open(model_file_path, "rb") as f:
+            blob_model_client.upload_blob(f, overwrite=True)
 
-        # Upload model file to Azure Blob Storage sử dụng model_id
-        model_blob_name = f"{model_id}_model.pkl"
-        model_blob_client = blob_service_client.get_blob_client(container=MODEL_CONTAINER, blob=model_blob_name)
-        with open(model_file_path, "rb") as data:
-            model_blob_client.upload_blob(data, overwrite=True)
+        logger.info(f"Model uploaded for company {company_id}")
 
-        # Prepare training result
-        training_result = {
-            "ModelVersion": model_version,
-            "ModelPath": f"{MODEL_CONTAINER}/{model_blob_name}",
-            "ModelId": model_id,
-            "Metrics": json.dumps({
-                "accuracy": 0.95,
-                "precision": 0.96,
-                "recall": 0.94
-            }).replace('"', '\\"'),
-            "TotalFacesCount": total_faces,
-            "TotalEmployeesCount": total_employees,
-            "FaceResults": face_results
+        # Calculate simple metrics
+        total_enrolled = len(successful_employees)
+        total_employees = total_enrolled + len(failed_employees)
+        success_rate = total_enrolled / total_employees if total_employees > 0 else 0
+
+        # Prepare metrics
+        metrics = {
+            "success_rate": success_rate,
+            "successful_enrollments": total_enrolled,
+            "failed_enrollments": len(failed_employees),
+            "total_faces_detected": total_faces_detected
         }
 
-        # Complete training and notify via SignalR
-        safe_signalr_invoke("UpdateTrainingProgress", [company_id, 100])
-        safe_signalr_invoke("CompleteTraining", [company_id, json.dumps(training_result)])
-
-        logger.info(f"Training completed for company {company_id} with model ID {model_id}")
+        # Send notification of partial or full success
+        if failed_employees:
+            logger.warning(
+                f"Partial training success for company {company_id}: {len(failed_employees)} employees failed")
+            send_training_result(
+                company_id=company_id,
+                model_id=model_id,
+                model_version=model_version,
+                model_path=f"{company_id}/{model_id}_model.pkl",
+                metrics=metrics,
+                total_faces=total_faces_detected,
+                total_employees=total_enrolled,
+                partially_failed=True,
+                failed_employees=failed_employees
+            )
+        else:
+            logger.info(f"Training completed successfully for company {company_id}")
+            send_training_result(
+                company_id=company_id,
+                model_id=model_id,
+                model_version=model_version,
+                model_path=f"{company_id}/{model_id}_model.pkl",
+                metrics=metrics,
+                total_faces=total_faces_detected,
+                total_employees=total_enrolled
+            )
 
     except Exception as e:
-        logger.error(f"Error during training: {str(e)}")
-        safe_signalr_invoke("TrainingError", [company_id, str(e)])
+        logger.error(f"Training failed for {company_id}: {e}")
+        send_training_error(company_id, str(e))
     finally:
-        # Clean up temporary directory
         if temp_dataset_dir and os.path.exists(temp_dataset_dir):
             shutil.rmtree(temp_dataset_dir)
 
 
-async def download_blobs(blobs_list, container_client, company_id, temp_dataset_dir):
-    """Helper function to download blobs"""
-    for blob in blobs_list:
-        # Create relative path: remove <company_id>/ from blob name
-        relative_path = os.path.relpath(blob.name, start=f"{company_id}/")
-        local_file_path = os.path.join(temp_dataset_dir, relative_path)
-        os.makedirs(os.path.dirname(local_file_path), exist_ok=True)
-        blob_client = container_client.get_blob_client(blob)
-        with open(local_file_path, "wb") as f:
-            f.write(blob_client.download_blob().readall())
-
-    return temp_dataset_dir
-
-
-def process_face_image(yolo_model, image_path, cropped_folder, file_name):
-    """Process individual face image, returns success status"""
-    try:
-        image = cv2.imread(image_path)
-        if image is None:
-            return False
-
-        results = yolo_model(image)
-        if not results or len(results) == 0 or len(results[0].boxes) == 0:
-            return False
-
-        # Select first detection
-        box = results[0].boxes.xyxy[0].cpu().numpy().astype(int)
-        x1, y1, x2, y2 = box
-        # Add margin (20%)
-        w = x2 - x1
-        h = y2 - y1
-        margin_x = int(w * 0.2)
-        margin_y = int(h * 0.2)
-        x1_adj = max(0, x1 - margin_x)
-        y1_adj = max(0, y1 - margin_y)
-        x2_adj = min(image.shape[1], x2 + margin_x)
-        y2_adj = min(image.shape[0], y2 + margin_y)
-        face_crop = image[y1_adj:y2_adj, x1_adj:x2_adj]
-
-        # Save cropped face image
-        cropped_image_path = os.path.join(cropped_folder, file_name)
-        success = cv2.imwrite(cropped_image_path, face_crop)
-        return success
-    except Exception as e:
-        logger.error(f"Error processing image {image_path}: {str(e)}")
-        return False
-
-
+# FastAPI app
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifespan event handler for FastAPI with event loop reference capture"""
-    global signalr_connection, main_event_loop
-
-    # Store reference to the main event loop
+    global main_event_loop
     main_event_loop = asyncio.get_event_loop()
-    logger.info(f"Main event loop captured: {main_event_loop}")
 
-    # Connect to SignalR on startup
-    try:
-        connection_success = await connect_to_signalr()
-        if not connection_success:
-            logger.warning("Failed to connect to SignalR hub on startup. Will continue without SignalR connection.")
-        else:
-            logger.info("Successfully connected to SignalR hub")
+    # Initial RabbitMQ connection setup
+    setup_rabbitmq_connection()
 
-        # Start the training queue processor
-        asyncio.create_task(process_training_queue())
-        logger.info("Training queue processor started")
+    # Start the RabbitMQ consumer in a background thread
+    threading.Thread(target=start_rabbitmq_consumer, daemon=True).start()
 
-        # Start the training timeout monitor
-        asyncio.create_task(monitor_training_timeouts())
-        logger.info("Training timeout monitor started")
-
-    except Exception as e:
-        logger.error(f"Error during startup: {str(e)}")
+    # Start the background tasks
+    asyncio.create_task(process_training_queue())
+    asyncio.create_task(monitor_training_timeouts())
+    asyncio.create_task(monitor_rabbitmq_connection())
 
     yield
 
     # Cleanup on shutdown
-    if signalr_connection:
+    if rabbit_connection and rabbit_connection.is_open:
         try:
-            signalr_connection.stop()
-            logger.info("Disconnected from SignalR hub")
+            rabbit_connection.close()
         except Exception as e:
-            logger.error(f"Error disconnecting from SignalR hub: {str(e)}")
-
-    # Clean up thread pool
-    thread_pool.shutdown(wait=False)
+            logger.error(f"Error closing RabbitMQ connection: {e}")
 
 
-# Initialize FastAPI app with lifespan
 app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/health")
-async def health_check():
-    """Health check endpoint"""
-    is_healthy = signalr_connection is not None
-    queue_size = training_queue.qsize() if training_queue else 0
+async def health():
+    rabbitmq_status = "connected" if check_rabbitmq_connection() else "disconnected"
+    backup_queue_size = message_backup_queue.qsize()
 
     with active_trainings_lock:
-        active_jobs = len(active_trainings)
-
-    return {
-        "status": "healthy" if is_healthy else "unhealthy",
-        "service": "face-recognition-training-api",
-        "signalr_connected": is_healthy,
-        "queue_status": {
-            "pending_jobs": queue_size,
-            "active_jobs": active_jobs,
-            "max_concurrent_jobs": MAX_CONCURRENT_TRAININGS
+        return {
+            "status": "ok",
+            "active_jobs": list(active_trainings.keys()),
+            "queue_size": training_queue.qsize(),
+            "rabbitmq_status": rabbitmq_status,
+            "backup_queue_size": backup_queue_size
         }
-    }
-
-
-@app.get("/queue")
-async def queue_status():
-    """Endpoint to check the training queue status"""
-    queue_size = training_queue.qsize()
-
-    with active_trainings_lock:
-        active_jobs = [
-            {
-                "company_id": company_id,
-                "model_id": info["model_id"],
-                "running_time": int(time.time() - info["start_time"]),
-                "time_remaining": max(0, TRAINING_TIMEOUT - int(time.time() - info["start_time"]))
-            }
-            for company_id, info in active_trainings.items()
-        ]
-
-    return {
-        "pending_jobs": queue_size,
-        "active_jobs": active_jobs,
-        "max_concurrent_jobs": MAX_CONCURRENT_TRAININGS,
-        "timeout_seconds": TRAINING_TIMEOUT
-    }
 
 
 if __name__ == "__main__":

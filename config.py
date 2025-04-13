@@ -16,8 +16,16 @@ AZURE = {
     "dataset_container": "training-images"
 }
 
+RABBITMQ = {
+    "host": "localhost",
+    "port": 5672,
+    "username": "admin",
+    "password": "admin123",
+    "train_queue": "ai_training_requests",
+    "notify_queue": "client_notify_queue"
+}
+
 API_CONFIG = {
-    "base_url": "https://smartaidoor.pro.vn/api",
-    "signalr_hub_url": "https://smartaidoor.pro.vn/ai-training-hub",
+    "base_url": "https://3493-118-70-100-180.ngrok-free.app/api",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

@@ -1,13 +1,16 @@
-# models/facenet_recognizer.py
-
 import os
 import cv2
 import numpy as np
 import torch
+import logging
 from facenet_pytorch import InceptionResnetV1
 from keras.src.legacy.preprocessing.image import ImageDataGenerator
 from torchvision import transforms
 from PIL import Image
+
+# Setup logging
+logger = logging.getLogger("facenet_recognizer")
+logging.basicConfig(level=logging.INFO)
 
 
 def apply_random_occlusion(image, occlusion_ratio=0.2):
@@ -42,9 +45,15 @@ class FaceNetRecognizer:
         """
         self.threshold = threshold
         self.device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
+        logger.info(f"Using device: {self.device} for FaceNet")
 
         # Khởi tạo model FaceNet pretrained
-        self.model = InceptionResnetV1(pretrained='vggface2').eval().to(self.device)
+        try:
+            self.model = InceptionResnetV1(pretrained='vggface2').eval().to(self.device)
+            logger.info("FaceNet model loaded successfully")
+        except Exception as e:
+            logger.error(f"Error loading FaceNet model: {e}")
+            raise
 
         # Pipeline chuẩn cho inference (hoặc enroll không augment)
         # FaceNet pretrained thường expect ảnh đầu vào được chuẩn hóa về khoảng [-1, 1],
@@ -71,22 +80,44 @@ class FaceNetRecognizer:
 
         # Cơ sở dữ liệu embedding: { employee_name: {"embedding": np.array, "count": int} }
         self.employee_db = {}
+        logger.info("FaceNetRecognizer initialized with parameters: " +
+                    f"threshold={threshold}, use_augmentation={use_augmentation}, " +
+                    f"occlusion_probability={occlusion_probability}, occlusion_ratio={occlusion_ratio}")
 
     def enroll_multiple(self, employee_name, folder_path, incremental=False, augment_times=1):
         """
-        Enroll một nhân viên từ nhiều ảnh trong folder_path.
-        Nếu self.use_augmentation=True thì áp dụng ImageDataGenerator để tạo thêm dữ liệu
-        và có khả năng áp dụng occlusion ngẫu nhiên.
-        augment_times: Số lượng phiên bản augment được tạo ra từ mỗi ảnh gốc.
-        Nếu incremental=True và nhân viên đã tồn tại, cập nhật embedding theo trung bình có trọng số.
+        Enroll multiple images of an employee with detailed error reporting.
+        Returns: (success, message) tuple where success is a boolean and message contains details
         """
         embeddings = []
-        for file in os.listdir(folder_path):
-            if file.lower().endswith(('.jpg', '.png')):
+        processed_images = 0
+        failed_images = 0
+
+        # Check if folder exists
+        if not os.path.exists(folder_path):
+            error_msg = f"Folder not found: {folder_path}"
+            logger.error(error_msg)
+            return False, error_msg
+
+        # Check if folder has any images
+        image_files = [f for f in os.listdir(folder_path) if f.lower().endswith(('.jpg', '.png'))]
+        if not image_files:
+            error_msg = f"No image files found in {folder_path}"
+            logger.error(error_msg)
+            return False, error_msg
+
+        logger.info(f"Starting enrollment for {employee_name} with {len(image_files)} images")
+
+        for file in image_files:
+            try:
                 image_path = os.path.join(folder_path, file)
                 image = cv2.imread(image_path)
                 if image is None:
+                    logger.warning(f"Could not read image: {image_path}")
+                    failed_images += 1
                     continue
+
+                processed_images += 1
 
                 # Chuyển đổi từ BGR sang RGB và resize về 160x160
                 image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -112,62 +143,59 @@ class FaceNetRecognizer:
                         aug_image = (aug_image - 0.5) / 0.5
                         # Chuyển đổi sang tensor (định dạng: C x H x W)
                         aug_tensor = torch.from_numpy(aug_image.transpose(2, 0, 1)).float().unsqueeze(0).to(self.device)
-                        with torch.no_grad():
-                            embedding = self.model(aug_tensor).cpu().numpy()[0]
-                        embeddings.append(embedding)
+                        try:
+                            with torch.no_grad():
+                                embedding = self.model(aug_tensor).cpu().numpy()[0]
+                            embeddings.append(embedding)
+                        except Exception as e:
+                            logger.error(f"Error generating embedding for augmented image {file}: {e}")
                 else:
                     # Không dùng augmentation: sử dụng pipeline cơ bản
-                    pil_img = Image.fromarray(image_resized)
-                    img_tensor = self.base_transforms(pil_img).unsqueeze(0).to(self.device)
-                    with torch.no_grad():
-                        embedding = self.model(img_tensor).cpu().numpy()[0]
-                    embeddings.append(embedding)
+                    try:
+                        pil_img = Image.fromarray(image_resized)
+                        img_tensor = self.base_transforms(pil_img).unsqueeze(0).to(self.device)
+                        with torch.no_grad():
+                            embedding = self.model(img_tensor).cpu().numpy()[0]
+                        embeddings.append(embedding)
+                    except Exception as e:
+                        logger.error(f"Error generating embedding for image {file}: {e}")
+                        failed_images += 1
+
+            except Exception as e:
+                logger.error(f"Error processing image {file}: {e}")
+                failed_images += 1
+                continue
 
         if len(embeddings) == 0:
-            print(f"Không enroll được {employee_name}: không phát hiện khuôn mặt nào.")
-            return False
+            error_msg = f"Failed to enroll {employee_name}: no valid face embeddings generated. Processed: {processed_images}, Failed: {failed_images}"
+            logger.error(error_msg)
+            return False, error_msg
 
-        new_avg_embedding = np.mean(embeddings, axis=0)
-        new_count = len(embeddings)
+        try:
+            new_avg_embedding = np.mean(embeddings, axis=0)
+            new_count = len(embeddings)
 
-        if incremental and employee_name in self.employee_db:
-            old_data = self.employee_db[employee_name]
-            old_embedding = old_data["embedding"]
-            old_count = old_data["count"]
-            combined_count = old_count + new_count
-            combined_embedding = (old_embedding * old_count + new_avg_embedding * new_count) / combined_count
-            self.employee_db[employee_name]["embedding"] = combined_embedding
-            self.employee_db[employee_name]["count"] = combined_count
-            print(f"Incrementally enrolled {employee_name}: thêm {new_count} ảnh. Tổng ảnh: {combined_count}")
-        else:
-            self.employee_db[employee_name] = {
-                "embedding": new_avg_embedding,
-                "count": new_count
-            }
-            print(f"Enroll thành công: {employee_name} với {new_count} ảnh")
+            if incremental and employee_name in self.employee_db:
+                old_data = self.employee_db[employee_name]
+                old_embedding = old_data["embedding"]
+                old_count = old_data["count"]
+                combined_count = old_count + new_count
+                combined_embedding = (old_embedding * old_count + new_avg_embedding * new_count) / combined_count
+                self.employee_db[employee_name]["embedding"] = combined_embedding
+                self.employee_db[employee_name]["count"] = combined_count
+                success_msg = f"Incrementally enrolled {employee_name}: added {new_count} embeddings (from {processed_images} images). Total embeddings: {combined_count}"
+                logger.info(success_msg)
+            else:
+                self.employee_db[employee_name] = {
+                    "embedding": new_avg_embedding,
+                    "count": new_count
+                }
+                success_msg = f"Successfully enrolled {employee_name} with {new_count} embeddings from {processed_images} images"
+                logger.info(success_msg)
 
-        return True
+            return True, success_msg
 
-    def recognize(self, face_image):
-        """
-        Nhận diện nhân viên từ ảnh khuôn mặt đã crop.
-        Trả về: (employee_name, similarity) nếu similarity vượt ngưỡng, ngược lại (None, 0).
-        """
-        image_rgb = cv2.cvtColor(face_image, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(image_rgb)
-        img_tensor = self.base_transforms(pil_img).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            embedding = self.model(img_tensor).cpu().numpy()[0]
-
-        best_score = 0
-        best_employee = None
-
-        for employee, data in self.employee_db.items():
-            db_emb = data["embedding"]
-            sim = np.dot(embedding, db_emb) / (np.linalg.norm(embedding) * np.linalg.norm(db_emb))
-            if sim > best_score and sim >= self.threshold:
-                best_score = sim
-                best_employee = employee
-
-        return best_employee, best_score
+        except Exception as e:
+            error_msg = f"Error during enrollment for {employee_name}: {e}"
+            logger.error(error_msg)
+            return False, error_msg

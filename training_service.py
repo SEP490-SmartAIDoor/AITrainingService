@@ -31,15 +31,11 @@ logging.basicConfig(level=logging.INFO)
 
 # Globals
 main_event_loop = None
-training_queue = asyncio.Queue()
-MAX_CONCURRENT_TRAININGS = 2
-TRAINING_TIMEOUT = 30 * 60
-training_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TRAININGS)
 active_trainings = {}
 active_trainings_lock = threading.Lock()
 
 # RabbitMQ connection setup
-RABBITMQ_RECONNECT_DELAY = 10  # seconds
+RABBITMQ_RECONNECT_DELAY = 5  # seconds
 RABBITMQ_MAX_RETRIES = 30  # max number of retries before giving up
 TRAIN_QUEUE = RABBITMQ["train_queue"]
 NOTIFY_QUEUE = RABBITMQ["notify_queue"]
@@ -280,49 +276,58 @@ def send_message_to_rabbitmq(queue_name, message_body):
     elif isinstance(message_body, str):
         message_body = message_body.encode("utf-8")
 
-    # Check connection and try to reconnect if needed
-    with rabbitmq_lock:
-        connection_ok = check_rabbitmq_connection()
+    try:
+        # Ensure queue exists
+        rabbit_channel.queue_declare(queue=queue_name, durable=True)
+        # Publish message
+        rabbit_channel.basic_publish(
+            exchange="",
+            routing_key=queue_name,
+            body=message_body,
+            properties=pika.BasicProperties(delivery_mode=2)  # Make message persistent
+        )
 
-        if not connection_ok:
-            # Backup the message for later delivery
-            logger.warning(f"RabbitMQ not available, backing up message to {queue_name}")
-            message_backup_queue.put((queue_name, message_body))
-            return False
-
-        try:
-            # Ensure queue exists
-            rabbit_channel.queue_declare(queue=queue_name, durable=True)
-
-            # Publish message
-            rabbit_channel.basic_publish(
-                exchange="",
-                routing_key=queue_name,
-                body=message_body,
-                properties=pika.BasicProperties(delivery_mode=2)  # Make message persistent
-            )
-            logger.info(f"Message sent to {queue_name}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to send message to RabbitMQ: {e}")
-            # Backup the message for later delivery
-            message_backup_queue.put((queue_name, message_body))
-            return False
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send message to RabbitMQ: {e}")
+        # Backup the message for later delivery
+        message_backup_queue.put((queue_name, message_body))
+        return False
 
 
-# Callback for processing RabbitMQ messages
 def callback(ch, method, properties, body):
     try:
         data = json.loads(body.decode())
         company_id = data.get("CompanyId")
         model_id = data.get("ModelId", f"model_{int(time.time())}")
         model_version = data.get("ModelVersion", "1.0")
-
         logger.info(f"[RabbitMQ] Received training request for company {company_id}, model {model_id}")
-        asyncio.run_coroutine_threadsafe(
-            training_queue.put((company_id, model_version, model_id)), main_event_loop
-        )
-        ch.basic_ack(delivery_tag=method.delivery_tag)
+
+        # Kiểm tra trạng thái training của công ty
+        with active_trainings_lock:
+            if company_id in active_trainings:
+                logger.info(f"Training already in progress for company {company_id}, rejecting new request")
+                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                return
+            else:
+                # Không có training nào đang chạy cho công ty này, bắt đầu train ngay
+                active_trainings[company_id] = True
+
+        # Start training in a separate thread
+        try:
+            # Process the message immediately
+            train_model_for_company(company_id, model_version, model_id)
+            # Mark training as complete
+            with active_trainings_lock:
+                active_trainings.pop(company_id, None)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+        except Exception as e:
+            logger.error(f"Error in training process: {e}")
+            # Clean up training status
+            with active_trainings_lock:
+                active_trainings.pop(company_id, None)
+            ch.basic_nack(delivery_tag=method.delivery_tag)
+
     except Exception as e:
         logger.error(f"[RabbitMQ] Error handling message: {e}")
         ch.basic_nack(delivery_tag=method.delivery_tag)
@@ -333,13 +338,13 @@ def send_training_result(company_id, model_id, model_version, model_path, metric
     """Send training result to RabbitMQ with retry logic and detailed information about partially failed trainings"""
     try:
         result = {
-            "ModelId": model_id,
-            "ModelVersion": model_version,
-            "ModelPath": model_path,
-            "Metrics": json.dumps(metrics),  # serialize dict thành string
-            "TotalFacesCount": total_faces,
-            "TotalEmployeesCount": total_employees,
-            "FaceResults": []  # optional
+            "modelId": model_id,
+            "modelVersion": model_version,
+            "modelPath": model_path,
+            "metrics": metrics,  # serialize dict thành string
+            "totalFacesCount": total_faces,
+            "totalEmployeesCount": total_employees,
+            "faceResults": []  # optional
         }
 
         if partially_failed:
@@ -348,8 +353,8 @@ def send_training_result(company_id, model_id, model_version, model_path, metric
                 result["FailedEmployees"] = failed_employees
 
         message = {
-            "CompanyId": company_id,
-            "Result": result
+            "companyId": company_id,
+            "result": result
         }
 
         success = send_message_to_rabbitmq(NOTIFY_QUEUE, message)
@@ -406,38 +411,7 @@ async def monitor_rabbitmq_connection():
                 process_backup_queue()
 
 
-# Training logic
-async def process_training_queue():
-    while True:
-        company_id, model_version, model_id = await training_queue.get()
-        async with training_semaphore:
-            logger.info(f"🔧 Training started for company {company_id}")
-            task = asyncio.create_task(train_model_for_company(company_id, model_version, model_id))
-            with active_trainings_lock:
-                active_trainings[company_id] = {"task": task, "start_time": time.time()}
-            await task
-            with active_trainings_lock:
-                active_trainings.pop(company_id, None)
-            training_queue.task_done()
-
-
-async def monitor_training_timeouts():
-    while True:
-        await asyncio.sleep(10)
-        current_time = time.time()
-        with active_trainings_lock:
-            for company_id, info in list(active_trainings.items()):
-                if current_time - info["start_time"] > TRAINING_TIMEOUT:
-                    logger.warning(f"⏰ Timeout: Cancelling training for {company_id}")
-                    task = info["task"]
-                    if task and not task.done():
-                        task.cancel()
-                    active_trainings.pop(company_id, None)
-                    # Send timeout error to RabbitMQ
-                    send_training_error(company_id, "Training timed out after 30 minutes", error_type="timeout_error")
-
-
-async def train_model_for_company(company_id: str, model_version="1.0", model_id=None):
+def train_model_for_company(company_id: str, model_version="1.0", model_id=None):
     temp_dataset_dir = None
     try:
         if not model_id:
@@ -581,7 +555,8 @@ async def train_model_for_company(company_id: str, model_version="1.0", model_id
                 failed_employees=failed_employees
             )
         else:
-            logger.info(f"Training completed successfully for company {company_id}")
+            logger.info(
+                f"Training completed successfully for company {company_id}, model id {model_id}, version {model_version}, {metrics}, {total_faces_detected}, {total_enrolled}")
             send_training_result(
                 company_id=company_id,
                 model_id=model_id,
@@ -602,24 +577,21 @@ async def train_model_for_company(company_id: str, model_version="1.0", model_id
 
 # FastAPI app
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(fastapi_app: FastAPI):
     global main_event_loop
-    main_event_loop = asyncio.get_event_loop()
+    main_event_loop = asyncio.get_running_loop()
 
-    # Initial RabbitMQ connection setup
+    # Thiết lập RabbitMQ connection
     setup_rabbitmq_connection()
-
-    # Start the RabbitMQ consumer in a background thread
+    # Khởi động consumer của RabbitMQ trong một thread riêng
     threading.Thread(target=start_rabbitmq_consumer, daemon=True).start()
 
-    # Start the background tasks
-    asyncio.create_task(process_training_queue())
-    asyncio.create_task(monitor_training_timeouts())
+    # Monitor RabbitMQ connection for backup queue processing
     asyncio.create_task(monitor_rabbitmq_connection())
 
     yield
 
-    # Cleanup on shutdown
+    # Cleanup khi tắt
     if rabbit_connection and rabbit_connection.is_open:
         try:
             rabbit_connection.close()
@@ -639,7 +611,6 @@ async def health():
         return {
             "status": "ok",
             "active_jobs": list(active_trainings.keys()),
-            "queue_size": training_queue.qsize(),
             "rabbitmq_status": rabbitmq_status,
             "backup_queue_size": backup_queue_size
         }

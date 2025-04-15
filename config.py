@@ -26,6 +26,6 @@ RABBITMQ = {
 }
 
 API_CONFIG = {
-    "base_url": "https://3493-118-70-100-180.ngrok-free.app/api",
+    "base_url": "https://4ad8-42-115-92-223.ngrok-free.app/api",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

@@ -61,7 +61,7 @@ def get_rabbitmq_connection():
         credentials=rabbit_credentials,
         heartbeat=30,  # Add heartbeat to detect connection drops
         blocked_connection_timeout=300,
-        connection_attempts=3,
+        connection_attempts=30,
         retry_delay=2
     )
 

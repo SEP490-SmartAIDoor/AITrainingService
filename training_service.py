@@ -91,70 +91,49 @@ def get_rabbitmq_connection():
     return None, None
 
 
-def setup_rabbitmq_connection():
-    """Setup RabbitMQ connection and return connection and channel"""
-    global rabbit_connection, rabbit_channel, rabbitmq_connected
+def consume_loop():
+    """Vòng lặp giữ kết nối và tiêu thụ tin nhắn, tự reconnect mỗi khi mất kết nối."""
+    params = pika.ConnectionParameters(
+        host=RABBITMQ["host"],
+        port=RABBITMQ["port"],
+        credentials=pika.PlainCredentials(RABBITMQ["username"], RABBITMQ["password"]),
+        heartbeat=30,
+        blocked_connection_timeout=300,
+    )
 
-    with rabbitmq_lock:
-        # Close existing connection if it exists
-        if rabbit_connection and rabbit_connection.is_open:
-            try:
-                rabbit_connection.close()
-            except Exception:
-                pass
-
-        rabbit_connection, rabbit_channel = get_rabbitmq_connection()
-
-    return rabbit_connection, rabbit_channel
-
-
-def check_rabbitmq_connection():
-    """Check if RabbitMQ connection is still alive and reconnect if needed"""
-    global rabbit_connection, rabbit_channel, rabbitmq_connected
-
-    with rabbitmq_lock:
-        if not rabbit_connection or not rabbit_connection.is_open:
-            logger.warning("RabbitMQ connection is closed, attempting to reconnect")
-            rabbit_connection, rabbit_channel = get_rabbitmq_connection()
-            if rabbit_connection and rabbit_channel:
-                # Reestablish consumer
-                setup_rabbitmq_consumer()
-                # Process any backed up messages
-                process_backup_queue()
-                rabbitmq_connected = True
-                return True
-            else:
-                rabbitmq_connected = False
-                return False
-
+    while True:
         try:
-            # Check connection is still valid
-            rabbit_connection.process_data_events(time_limit=0)
-            rabbitmq_connected = True
-            return True
-        except Exception as e:
-            logger.warning(f"Error checking RabbitMQ connection: {e}")
+            logger.info("Attempting to connect to RabbitMQ…")
+            conn = pika.BlockingConnection(params)
+            chan = conn.channel()
 
-            # Close the current connection if it exists
+            # **Gán global**
+            global rabbit_connection, rabbit_channel
+            rabbit_connection = conn
+            rabbit_channel = chan
+
+            # Declare queue & QoS
+            chan.queue_declare(queue=TRAIN_QUEUE, durable=True)
+            chan.basic_qos(prefetch_count=1)
+
+            # **Chạy xử lý backup trước khi consume**
+            process_backup_queue()
+
+            chan.basic_consume(queue=TRAIN_QUEUE, on_message_callback=callback)
+            logger.info("Connected to RabbitMQ — start consuming")
+            chan.start_consuming()
+
+        except (AMQPConnectionError, ConnectionClosedByBroker, ChannelClosedByBroker) as e:
+            logger.warning(f"Connection lost ({e!r}), reconnect in {RABBITMQ_RECONNECT_DELAY}s…")
             try:
-                if rabbit_connection and rabbit_connection.is_open:
-                    rabbit_connection.close()
-            except Exception:
+                conn.close()
+            except:
                 pass
+            time.sleep(RABBITMQ_RECONNECT_DELAY)
 
-            # Try to reconnect
-            rabbit_connection, rabbit_channel = get_rabbitmq_connection()
-            if rabbit_connection and rabbit_channel:
-                # Reestablish consumer
-                setup_rabbitmq_consumer()
-                # Process any backed up messages
-                process_backup_queue()
-                rabbitmq_connected = True
-                return True
-            else:
-                rabbitmq_connected = False
-                return False
-
+        except Exception as e:
+            logger.error(f"Unexpected error in consume_loop: {e!r}; retry in {RABBITMQ_RECONNECT_DELAY}s")
+            time.sleep(RABBITMQ_RECONNECT_DELAY)
 
 def process_backup_queue():
     """Process any messages that were backed up while RabbitMQ was down"""
@@ -181,89 +160,6 @@ def process_backup_queue():
             # Put the message back in the queue for retry later
             message_backup_queue.put((queue_name, message))
             break
-
-
-def setup_rabbitmq_consumer():
-    """Setup RabbitMQ consumer with the callback"""
-    if not rabbit_channel:
-        logger.warning("Cannot setup consumer: No RabbitMQ channel available")
-        return False
-
-    try:
-        rabbit_channel.basic_consume(queue=TRAIN_QUEUE, on_message_callback=callback)
-        logger.info("RabbitMQ consumer setup successfully")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to setup RabbitMQ consumer: {e}")
-        return False
-
-
-def start_rabbitmq_consumer():
-    """Start consuming messages from RabbitMQ with reconnection logic"""
-    global rabbit_connection, rabbit_channel
-
-    logger.info("[RabbitMQ] Consumer thread started")
-    consecutive_failures = 0
-
-    while True:
-        try:
-            if not rabbit_connection or not rabbit_channel:
-                logger.info("No RabbitMQ connection, attempting to connect...")
-                rabbit_connection, rabbit_channel = setup_rabbitmq_connection()
-                if not rabbit_connection or not rabbit_channel:
-                    # Không thể kết nối, chờ và thử lại
-                    consecutive_failures += 1
-                    wait_time = min(60, RABBITMQ_RECONNECT_DELAY * consecutive_failures)
-                    logger.warning(f"Failed to connect to RabbitMQ, waiting {wait_time} seconds before retry...")
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    consecutive_failures = 0  # Reset đếm thất bại
-
-            # Thiết lập consumer
-            if not setup_rabbitmq_consumer():
-                logger.warning("Failed to setup RabbitMQ consumer, retrying...")
-                time.sleep(RABBITMQ_RECONNECT_DELAY)
-                continue
-
-            logger.info("[RabbitMQ] Starting to consume messages")
-            # Bắt đầu tiêu thụ tin nhắn (hàm này chỉ return khi có lỗi hoặc kết nối bị đóng)
-            rabbit_channel.start_consuming()
-
-        except (AMQPConnectionError, ConnectionClosedByBroker, ChannelClosedByBroker) as e:
-            logger.warning(f"RabbitMQ connection lost: {str(e)}")
-
-            # Đóng kết nối hiện tại nếu còn mở
-            try:
-                if rabbit_connection and rabbit_connection.is_open:
-                    rabbit_connection.close()
-            except Exception:
-                pass
-
-            # Reset các biến kết nối
-            rabbit_connection = None
-            rabbit_channel = None
-
-            # Tăng số lần thất bại và chờ trước khi thử lại
-            consecutive_failures += 1
-            wait_time = min(60, RABBITMQ_RECONNECT_DELAY * (2 ** consecutive_failures))  # Thử backoff theo cấp số nhân
-            logger.info(f"Waiting {wait_time} seconds before reconnecting to RabbitMQ...")
-            time.sleep(wait_time)
-
-        except Exception as e:
-            logger.error(f"Unexpected error in RabbitMQ consumer: {str(e)}")
-            consecutive_failures += 1
-            wait_time = min(60, RABBITMQ_RECONNECT_DELAY * consecutive_failures)
-            time.sleep(wait_time)
-
-            # Reset kết nối để thử lại từ đầu
-            try:
-                if rabbit_connection and rabbit_connection.is_open:
-                    rabbit_connection.close()
-            except Exception:
-                pass
-            rabbit_connection = None
-            rabbit_channel = None
 
 
 def send_message_to_rabbitmq(queue_name, message_body):
@@ -399,16 +295,6 @@ def send_training_error(company_id, error_message, failed_employees=None, error_
             logger.warning(f"[RabbitMQ] Training error for company {company_id} backed up for later delivery")
     except Exception as e:
         logger.error(f"[RabbitMQ] Failed to send error message: {str(e)}")
-
-
-# Background task to periodically check RabbitMQ connection and process backup queue
-async def monitor_rabbitmq_connection():
-    """Periodic task to check RabbitMQ connection and process backup queue"""
-    while True:
-        await asyncio.sleep(30)  # Check every 30 seconds
-        with rabbitmq_lock:
-            if check_rabbitmq_connection() and not message_backup_queue.empty():
-                process_backup_queue()
 
 
 def train_model_for_company(company_id: str, model_version="1.0", model_id=None):
@@ -581,13 +467,8 @@ async def lifespan(fastapi_app: FastAPI):
     global main_event_loop
     main_event_loop = asyncio.get_running_loop()
 
-    # Thiết lập RabbitMQ connection
-    setup_rabbitmq_connection()
-    # Khởi động consumer của RabbitMQ trong một thread riêng
-    threading.Thread(target=start_rabbitmq_consumer, daemon=True).start()
-
-    # Monitor RabbitMQ connection for backup queue processing
-    asyncio.create_task(monitor_rabbitmq_connection())
+    # Chỉ cần khởi thread duy nhất này
+    threading.Thread(target=consume_loop, daemon=True).start()
 
     yield
 
@@ -604,17 +485,21 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    rabbitmq_status = "connected" if check_rabbitmq_connection() else "disconnected"
-    backup_queue_size = message_backup_queue.qsize()
+    # Kiểm tra RabbitMQ connection
+    rabbitmq_status = (
+        "connected"
+        if rabbit_connection is not None and rabbit_connection.is_open
+        else "disconnected"
+    )
 
+    backup_queue_size = message_backup_queue.qsize()
     with active_trainings_lock:
         return {
             "status": "ok",
-            "active_jobs": list(active_trainings.keys()),
             "rabbitmq_status": rabbitmq_status,
+            "active_jobs": list(active_trainings.keys()),
             "backup_queue_size": backup_queue_size
         }
-
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

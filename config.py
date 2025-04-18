@@ -17,7 +17,7 @@ AZURE = {
 }
 
 RABBITMQ = {
-    "host": "localhost",
+    "host": "https://smartaidoor.pro.vn",
     "port": 5672,
     "username": "admin",
     "password": "admin123",
@@ -26,6 +26,6 @@ RABBITMQ = {
 }
 
 API_CONFIG = {
-    "base_url": "https://4ad8-42-115-92-223.ngrok-free.app/api",
+    "base_url": "https://smartaidoor.pro.vn/api",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }

@@ -278,13 +278,13 @@ def send_training_error(company_id, error_message, failed_employees=None, error_
         if failed_employees:
             error_details["failed_employees"] = failed_employees
 
-        # Format error message as expected by CompanyAIService.HandleTrainingErrorAsync
+        # Format error message to match what Backend expects
         message = {
-            "CompanyId": company_id,
-            "Result": {
-                "Error": error_message,
-                "ErrorDetails": error_details,
-                "Status": "failed"
+            "companyId": company_id,  # Dùng camelCase thay vì PascalCase
+            "result": {
+                "error": error_message,  # Lower case "error" thay vì "Error"
+                "errorDetails": error_details,
+                "status": "failed"  # Lower case "status" thay vì "Status"
             }
         }
 

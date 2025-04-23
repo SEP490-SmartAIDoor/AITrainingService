@@ -26,6 +26,6 @@ RABBITMQ = {
 }
 
 API_CONFIG = {
-    "base_url": "https://b567-42-119-148-1.ngrok-free.app/api",
+    "base_url": "https://smartaidoor.pro.vn/api",
     "verify_ssl": True  # Set to True in production with proper SSL certificates
 }
